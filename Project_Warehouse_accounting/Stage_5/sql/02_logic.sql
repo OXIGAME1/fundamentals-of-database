@@ -12,20 +12,20 @@ LANGUAGE sql STABLE AS $$ SELECT status_id FROM order_status WHERE name = p_name
 CREATE FUNCTION op_type_id(p_name TEXT) RETURNS SMALLINT
 LANGUAGE sql STABLE AS $$ SELECT op_type_id FROM operation_type WHERE name = p_name $$;
 
--- Физический остаток товара на складе (по таблице batch_stock)
+-- Физический остаток товара на складе (по таблице stock)
 CREATE FUNCTION on_hand_qty(p_product INTEGER, p_warehouse INTEGER) RETURNS NUMERIC
 LANGUAGE sql STABLE AS $$
-    SELECT COALESCE(SUM(quantity), 0) FROM batch_stock
+    SELECT COALESCE(SUM(quantity), 0) FROM stock
     WHERE product_id = p_product AND warehouse_id = p_warehouse AND quantity > 0
 $$;
 
--- Резерв: строки заказов, статус которых «резервирует»; p_except_order — не учитывать этот заказ
+-- Резерв: позиции заказов, статус которых «резервирует»; p_except_order — не учитывать этот заказ
 CREATE FUNCTION reserved_qty(p_product INTEGER, p_warehouse INTEGER, p_except_order INTEGER DEFAULT NULL)
 RETURNS NUMERIC LANGUAGE sql STABLE AS $$
     SELECT COALESCE(SUM(l.quantity), 0)
     FROM customer_order o
     JOIN order_status s ON s.status_id = o.status_id AND s.reserves_stock
-    JOIN order_line  l ON l.order_id = o.order_id
+    JOIN order_item l ON l.order_id = o.order_id
     WHERE o.warehouse_id = p_warehouse AND l.product_id = p_product
       AND o.shipped_at IS NULL                       -- резервирующие статусы не бывают отгружены (Б17); для индекса ix_order_open
       AND o.order_id IS DISTINCT FROM p_except_order
@@ -46,16 +46,16 @@ LANGUAGE sql STABLE AS $$
         SELECT l.product_id, SUM(l.quantity) AS reserved
         FROM customer_order o
         JOIN order_status s ON s.status_id = o.status_id AND s.reserves_stock
-        JOIN order_line l ON l.order_id = o.order_id
+        JOIN order_item l ON l.order_id = o.order_id
         WHERE o.warehouse_id = p_warehouse AND o.shipped_at IS NULL
         GROUP BY l.product_id
     )
     SELECT p.product_id, p.sku, p.name, st.on_hand, COALESCE(res.reserved, 0),
            st.on_hand - COALESCE(res.reserved, 0)
     FROM product p
-    CROSS JOIN LATERAL (SELECT SUM(bs.quantity) AS on_hand FROM batch_stock bs
-                        WHERE bs.product_id = p.product_id AND bs.warehouse_id = p_warehouse
-                          AND bs.quantity > 0) st
+    CROSS JOIN LATERAL (SELECT SUM(st.quantity) AS on_hand FROM stock st
+                        WHERE st.product_id = p.product_id AND st.warehouse_id = p_warehouse
+                          AND st.quantity > 0) st
     LEFT JOIN res ON res.product_id = p.product_id
     WHERE p.category_id = p_category
       AND (p_name IS NULL OR p.name ILIKE '%' || p_name || '%')
@@ -126,9 +126,9 @@ CREATE TRIGGER order_check BEFORE INSERT OR UPDATE OR DELETE ON customer_order
     FOR EACH ROW EXECUTE FUNCTION trg_order_check();
 
 -- ---------------------------------------------------------------------
--- Строки заказа: менять можно только у «нового» заказа (Б4); Б2 — резерв ≤ доступного
+-- Состав заказа: менять можно только у «нового» заказа (Б4); Б2 — резерв ≤ доступного
 -- ---------------------------------------------------------------------
-CREATE FUNCTION trg_order_line_check() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION trg_order_item_check() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     v_order customer_order%ROWTYPE;
     v_avail NUMERIC;
@@ -137,29 +137,26 @@ BEGIN
     WHERE order_id = CASE WHEN TG_OP = 'DELETE' THEN OLD.order_id ELSE NEW.order_id END;
 
     IF v_order.status_id <> status_id('новый') THEN
-        -- каскадное удаление строк вместе с «новым» заказом сюда не попадает
-        RAISE EXCEPTION 'Б4: строки заказа % можно менять только в статусе «новый»', v_order.order_no;
+        -- каскадное удаление позиций вместе с «новым» заказом сюда не попадает
+        RAISE EXCEPTION 'Б4: состав заказа % можно менять только в статусе «новый»', v_order.order_no;
     END IF;
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
 
     -- Б2: сериализуем резервирование одного товара на одном складе
     PERFORM pg_advisory_xact_lock(v_order.warehouse_id, NEW.product_id);
     v_avail := on_hand_qty(NEW.product_id, v_order.warehouse_id)
-             - reserved_qty(NEW.product_id, v_order.warehouse_id, NEW.order_id)
-             - COALESCE((SELECT SUM(quantity) FROM order_line
-                         WHERE order_id = NEW.order_id AND product_id = NEW.product_id
-                           AND line_no <> NEW.line_no), 0);
+             - reserved_qty(NEW.product_id, v_order.warehouse_id, NEW.order_id);
     IF NEW.quantity > v_avail THEN
         RAISE EXCEPTION 'Б2: резерв % превышает доступный остаток % (товар %, склад %)',
             NEW.quantity, v_avail, NEW.product_id, v_order.warehouse_id;
     END IF;
     RETURN NEW;
 END $$;
-CREATE TRIGGER order_line_check BEFORE INSERT OR UPDATE OR DELETE ON order_line
-    FOR EACH ROW EXECUTE FUNCTION trg_order_line_check();
+CREATE TRIGGER order_item_check BEFORE INSERT OR UPDATE OR DELETE ON order_item
+    FOR EACH ROW EXECUTE FUNCTION trg_order_item_check();
 
 -- ---------------------------------------------------------------------
--- Б4. Проведённая поставка неизменяема; у её партий меняется только размещение
+-- Б4. Проведённая поставка и её состав неизменяемы
 -- ---------------------------------------------------------------------
 CREATE FUNCTION trg_supply_check() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -171,26 +168,20 @@ END $$;
 CREATE TRIGGER supply_check BEFORE UPDATE OR DELETE ON supply
     FOR EACH ROW EXECUTE FUNCTION trg_supply_check();
 
-CREATE FUNCTION trg_batch_check() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION trg_supply_item_check() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     v_posted BOOLEAN;
 BEGIN
     SELECT is_posted INTO v_posted FROM supply
     WHERE supply_id = CASE WHEN TG_OP = 'DELETE' THEN OLD.supply_id ELSE NEW.supply_id END;
-    -- v_posted IS NULL: поставка уже удаляется (каскад ON DELETE CASCADE удаляет её позиции)
-    IF v_posted IS NOT TRUE THEN
-        RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+    -- v_posted IS NULL: поставка уже удаляется (каскад ON DELETE CASCADE удаляет её состав)
+    IF v_posted IS TRUE THEN
+        RAISE EXCEPTION 'Б4: состав проведённой поставки изменять нельзя';
     END IF;
-    IF TG_OP = 'UPDATE' AND
-       (NEW.supply_id, NEW.line_no, NEW.product_id, NEW.quantity, NEW.purchase_price, NEW.expires_on)
-       IS NOT DISTINCT FROM
-       (OLD.supply_id, OLD.line_no, OLD.product_id, OLD.quantity, OLD.purchase_price, OLD.expires_on) THEN
-        RETURN NEW;                                   -- размещение: меняются только зона и ячейка
-    END IF;
-    RAISE EXCEPTION 'Б4: партии проведённой поставки изменять нельзя (можно только размещать)';
+    RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
 END $$;
-CREATE TRIGGER batch_check BEFORE INSERT OR UPDATE OR DELETE ON batch
-    FOR EACH ROW EXECUTE FUNCTION trg_batch_check();
+CREATE TRIGGER supply_item_check BEFORE INSERT OR UPDATE OR DELETE ON supply_item
+    FOR EACH ROW EXECUTE FUNCTION trg_supply_item_check();
 
 -- ---------------------------------------------------------------------
 -- Журнал движений: проверки до вставки (Б12, Б14, Б15, Б16)
@@ -198,12 +189,12 @@ CREATE TRIGGER batch_check BEFORE INSERT OR UPDATE OR DELETE ON batch
 CREATE FUNCTION trg_movement_before() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     t operation_type%ROWTYPE;
-    b batch%ROWTYPE;
-    v_line_product INTEGER;
+    v_expires DATE;
     v_order_wh INTEGER;
 BEGIN
     SELECT * INTO t FROM operation_type WHERE op_type_id = NEW.op_type_id;
-    SELECT * INTO b FROM batch WHERE supply_id = NEW.supply_id AND line_no = NEW.batch_line_no;
+    SELECT expires_on INTO v_expires FROM supply_item
+    WHERE supply_id = NEW.supply_id AND product_id = NEW.product_id;
 
     -- Б14: знак количества
     IF t.sign <> 0 AND sign(NEW.quantity) <> t.sign THEN
@@ -211,21 +202,20 @@ BEGIN
             CASE t.sign WHEN 1 THEN 'положительным' ELSE 'отрицательным' END;
     END IF;
 
-    -- Б15: ссылка на строку заказа обязательна ровно для операций «по заказу»
-    IF t.requires_order_line <> (NEW.order_id IS NOT NULL) THEN
-        RAISE EXCEPTION 'Б15: операция «%» % ссылки на строку заказа', t.name,
-            CASE WHEN t.requires_order_line THEN 'требует' ELSE 'не допускает' END;
+    -- Б15: ссылка на позицию заказа обязательна ровно для операций «по заказу»
+    IF t.requires_order <> (NEW.order_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'Б15: операция «%» % ссылки на заказ', t.name,
+            CASE WHEN t.requires_order THEN 'требует' ELSE 'не допускает' END;
     END IF;
     IF NEW.order_id IS NOT NULL THEN
-        SELECT l.product_id, o.warehouse_id INTO v_line_product, v_order_wh
-        FROM order_line l JOIN customer_order o USING (order_id)
-        WHERE l.order_id = NEW.order_id AND l.line_no = NEW.order_line_no;
-        IF v_line_product <> b.product_id OR v_order_wh <> NEW.warehouse_id THEN
-            RAISE EXCEPTION 'Б15: товар партии или склад не совпадают со строкой заказа';
+        -- товар совпадает с позицией заказа благодаря составному FK (order_id, product_id)
+        SELECT warehouse_id INTO v_order_wh FROM customer_order WHERE order_id = NEW.order_id;
+        IF v_order_wh <> NEW.warehouse_id THEN
+            RAISE EXCEPTION 'Б15: склад движения не совпадает со складом заказа';
         END IF;
         -- Б12: просроченный товар не отгружается
-        IF b.expires_on < current_date THEN
-            RAISE EXCEPTION 'Б12: партия %/% просрочена (годен до %)', b.supply_id, b.line_no, b.expires_on;
+        IF v_expires < current_date THEN
+            RAISE EXCEPTION 'Б12: товар % из поставки % просрочен (годен до %)', NEW.product_id, NEW.supply_id, v_expires;
         END IF;
     END IF;
 
@@ -243,23 +233,22 @@ END $$;
 CREATE TRIGGER movement_before BEFORE INSERT ON stock_movement
     FOR EACH ROW EXECUTE FUNCTION trg_movement_before();
 
--- Б1: пересчёт остатка партии; CHECK (quantity >= 0) в batch_stock не даёт уйти в минус.
--- SECURITY DEFINER — пользователи не получают прав на batch_stock напрямую.
+-- Б1: пересчёт остатка; CHECK (quantity >= 0) в stock не даёт уйти в минус.
+-- SECURITY DEFINER — пользователи не получают прав на stock напрямую.
 CREATE FUNCTION trg_movement_after() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = warehouse AS $$
 BEGIN
     -- сначала UPDATE: у INSERT ... ON CONFLICT CHECK проверяется по вставляемой (отрицательной) строке
-    UPDATE batch_stock SET quantity = quantity + NEW.quantity
-    WHERE supply_id = NEW.supply_id AND line_no = NEW.batch_line_no AND warehouse_id = NEW.warehouse_id;
+    UPDATE stock SET quantity = quantity + NEW.quantity
+    WHERE supply_id = NEW.supply_id AND product_id = NEW.product_id AND warehouse_id = NEW.warehouse_id;
     IF NOT FOUND THEN
-        INSERT INTO batch_stock (supply_id, line_no, warehouse_id, product_id, quantity)
-        SELECT NEW.supply_id, NEW.batch_line_no, NEW.warehouse_id, b.product_id, NEW.quantity
-        FROM batch b WHERE b.supply_id = NEW.supply_id AND b.line_no = NEW.batch_line_no;
+        INSERT INTO stock (supply_id, product_id, warehouse_id, quantity)
+        VALUES (NEW.supply_id, NEW.product_id, NEW.warehouse_id, NEW.quantity);
     END IF;
     RETURN NULL;
 EXCEPTION WHEN check_violation THEN
-    RAISE EXCEPTION 'Б1: остаток партии %/% на складе % стал бы отрицательным',
-        NEW.supply_id, NEW.batch_line_no, NEW.warehouse_id;
+    RAISE EXCEPTION 'Б1: остаток товара % из поставки % на складе % стал бы отрицательным',
+        NEW.product_id, NEW.supply_id, NEW.warehouse_id;
 END $$;
 CREATE TRIGGER movement_after AFTER INSERT ON stock_movement
     FOR EACH ROW EXECUTE FUNCTION trg_movement_after();
@@ -286,7 +275,7 @@ BEGIN
         SELECT 1 FROM stock_movement p
         WHERE (p.paired_movement_id = NEW.movement_id OR p.movement_id = NEW.paired_movement_id)
           AND p.op_type_id = NEW.op_type_id
-          AND p.supply_id = NEW.supply_id AND p.batch_line_no = NEW.batch_line_no
+          AND p.supply_id = NEW.supply_id AND p.product_id = NEW.product_id
           AND p.quantity = -NEW.quantity AND p.warehouse_id <> NEW.warehouse_id) THEN
         RAISE EXCEPTION 'Б16: у движения % нет парного движения на другом складе', NEW.movement_id;
     END IF;
@@ -299,7 +288,7 @@ CREATE CONSTRAINT TRIGGER movement_pair AFTER INSERT ON stock_movement
 -- ---------------------------------------------------------------------
 -- Операции склада (процессы этапа 1)
 -- ---------------------------------------------------------------------
--- Приёмка: проведение поставки — приход по каждой партии
+-- Приёмка: проведение поставки — приход по каждой позиции состава
 CREATE FUNCTION post_supply(p_supply_id INTEGER, p_employee_id INTEGER) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -310,22 +299,22 @@ BEGIN
         RAISE EXCEPTION 'Поставка % уже проведена', s.supply_no;
     END IF;
     -- приход датируется днём поставки
-    INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, op_at, employee_id, comment)
-    SELECT b.supply_id, b.line_no, s.warehouse_id, b.quantity, op_type_id('приход'), s.supply_date, p_employee_id,
+    INSERT INTO stock_movement (product_id, warehouse_id, supply_id, quantity, op_type_id, op_at, employee_id, comment)
+    SELECT i.product_id, s.warehouse_id, i.supply_id, i.quantity, op_type_id('приход'), s.supply_date, p_employee_id,
            'Приёмка по поставке ' || s.supply_no
-    FROM batch b WHERE b.supply_id = p_supply_id ORDER BY b.line_no;
+    FROM supply_item i WHERE i.supply_id = p_supply_id ORDER BY i.product_id;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'В поставке % нет позиций', s.supply_no;
+        RAISE EXCEPTION 'В поставке % нет товаров', s.supply_no;
     END IF;
     UPDATE supply SET is_posted = true WHERE supply_id = p_supply_id;
 END $$;
 
--- Отгрузка заказа: списание по FIFO (Б5), без просроченных партий (Б12)
+-- Отгрузка заказа: списание по FIFO — сначала товар самых ранних поставок (Б5), без просрочки (Б12)
 CREATE FUNCTION ship_order(p_order_id INTEGER, p_employee_id INTEGER, p_at TIMESTAMPTZ DEFAULT now()) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE
     o customer_order%ROWTYPE;
-    l order_line%ROWTYPE;
+    l order_item%ROWTYPE;
     r RECORD;
     v_left NUMERIC; v_take NUMERIC;
 BEGIN
@@ -333,24 +322,24 @@ BEGIN
     IF o.status_id <> status_id('собран') THEN
         RAISE EXCEPTION 'Б3: отгрузить можно только заказ в статусе «собран»';
     END IF;
-    FOR l IN SELECT * FROM order_line WHERE order_id = p_order_id ORDER BY line_no LOOP
+    FOR l IN SELECT * FROM order_item WHERE order_id = p_order_id ORDER BY product_id LOOP
         v_left := l.quantity;
         FOR r IN
-            SELECT bs.supply_id, bs.line_no, bs.quantity
-            FROM batch_stock bs
-            JOIN batch  b ON b.supply_id = bs.supply_id AND b.line_no = bs.line_no
-            JOIN supply s ON s.supply_id = bs.supply_id
-            WHERE bs.product_id = l.product_id AND bs.warehouse_id = o.warehouse_id
-              AND bs.quantity > 0 AND (b.expires_on IS NULL OR b.expires_on >= current_date)
-            ORDER BY s.supply_date, bs.supply_id, bs.line_no                 -- FIFO
-            FOR UPDATE OF bs
+            SELECT st.supply_id, st.quantity
+            FROM stock st
+            JOIN supply_item i ON i.supply_id = st.supply_id AND i.product_id = st.product_id
+            JOIN supply s ON s.supply_id = st.supply_id
+            WHERE st.product_id = l.product_id AND st.warehouse_id = o.warehouse_id
+              AND st.quantity > 0 AND (i.expires_on IS NULL OR i.expires_on >= current_date)
+            ORDER BY s.supply_date, st.supply_id                              -- FIFO
+            FOR UPDATE OF st
         LOOP
             EXIT WHEN v_left = 0;
             v_take := LEAST(v_left, r.quantity);
-            INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id,
-                                        op_at, employee_id, order_id, order_line_no)
-            VALUES (r.supply_id, r.line_no, o.warehouse_id, -v_take, op_type_id('отгрузка'),
-                    p_at, p_employee_id, l.order_id, l.line_no);
+            INSERT INTO stock_movement (product_id, warehouse_id, supply_id, quantity, op_type_id,
+                                        op_at, employee_id, order_id)
+            VALUES (l.product_id, o.warehouse_id, r.supply_id, -v_take, op_type_id('отгрузка'),
+                    p_at, p_employee_id, l.order_id);
             v_left := v_left - v_take;
         END LOOP;
         IF v_left > 0 THEN
@@ -360,24 +349,41 @@ BEGIN
     UPDATE customer_order SET status_id = status_id('отгружен'), shipped_at = p_at WHERE order_id = p_order_id;
 END $$;
 
--- Перемещение партии между складами: два парных движения (Б16)
-CREATE FUNCTION transfer_batch(p_supply_id INTEGER, p_line_no SMALLINT, p_from INTEGER, p_to INTEGER,
-                               p_qty NUMERIC, p_employee_id INTEGER, p_at TIMESTAMPTZ DEFAULT now()) RETURNS BIGINT
+-- Перемещение товара между складами: по FIFO, на каждую поставку — пара движений (Б16).
+-- Возвращает число перемещённых пар.
+CREATE FUNCTION transfer_product(p_product_id INTEGER, p_from INTEGER, p_to INTEGER, p_qty NUMERIC,
+                                 p_employee_id INTEGER, p_at TIMESTAMPTZ DEFAULT now()) RETURNS INTEGER
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_out BIGINT; v_in BIGINT;
+    r RECORD;
+    v_left NUMERIC := p_qty; v_take NUMERIC;
+    v_out BIGINT; v_pairs INTEGER := 0;
 BEGIN
     IF p_from = p_to OR p_qty <= 0 THEN
         RAISE EXCEPTION 'Перемещение: склады должны различаться, количество > 0';
     END IF;
-    INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, op_at, employee_id)
-    VALUES (p_supply_id, p_line_no, p_from, -p_qty, op_type_id('перемещение'), p_at, p_employee_id)
-    RETURNING movement_id INTO v_out;
-    INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, op_at, employee_id,
-                                paired_movement_id)
-    VALUES (p_supply_id, p_line_no, p_to, p_qty, op_type_id('перемещение'), p_at, p_employee_id, v_out)
-    RETURNING movement_id INTO v_in;
-    RETURN v_in;
+    FOR r IN
+        SELECT st.supply_id, st.quantity
+        FROM stock st JOIN supply s ON s.supply_id = st.supply_id
+        WHERE st.product_id = p_product_id AND st.warehouse_id = p_from AND st.quantity > 0
+        ORDER BY s.supply_date, st.supply_id
+        FOR UPDATE OF st
+    LOOP
+        EXIT WHEN v_left = 0;
+        v_take := LEAST(v_left, r.quantity);
+        INSERT INTO stock_movement (product_id, warehouse_id, supply_id, quantity, op_type_id, op_at, employee_id)
+        VALUES (p_product_id, p_from, r.supply_id, -v_take, op_type_id('перемещение'), p_at, p_employee_id)
+        RETURNING movement_id INTO v_out;
+        INSERT INTO stock_movement (product_id, warehouse_id, supply_id, quantity, op_type_id, op_at, employee_id,
+                                    paired_movement_id)
+        VALUES (p_product_id, p_to, r.supply_id, v_take, op_type_id('перемещение'), p_at, p_employee_id, v_out);
+        v_left := v_left - v_take;
+        v_pairs := v_pairs + 1;
+    END LOOP;
+    IF v_left > 0 THEN
+        RAISE EXCEPTION 'Б1: на складе % не хватает % ед. товара %', p_from, v_left, p_product_id;
+    END IF;
+    RETURN v_pairs;
 END $$;
 
 -- Все функции схемы работают с фиксированным search_path (защита от подмены объектов)

@@ -15,9 +15,9 @@ BEGIN;
 INSERT INTO storage_zone (warehouse_id, zone_no, name, zone_type_id) VALUES (1, 1, 'Дубль зоны', 1);
 ROLLBACK;
 
--- @@ C2 | PK | pk_order_line | дубликат составного ключа (заказ, № позиции)
+-- @@ C2 | PK | pk_order_item | один товар дважды в одном заказе (составной ключ заказ + товар)
 BEGIN;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price) VALUES (11, 1, 12, 1, 1990);
+INSERT INTO order_item (order_id, product_id, quantity, sale_price) VALUES (11, 14, 1, 3490);
 ROLLBACK;
 
 -- ===================== FOREIGN KEY =====================
@@ -36,10 +36,10 @@ BEGIN;
 DELETE FROM category WHERE name = 'Электроника';
 ROLLBACK;
 
--- @@ C6 | FK (составной) | fk_movement_batch | движение по несуществующей партии
+-- @@ C6 | FK (составной) | fk_movement_supply_item | движение товара, которого не было в поставке
 BEGIN;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id)
-VALUES (1, 99, 1, 5, op_type_id('приход'), 3);
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id)
+VALUES (1, 3, 1, 5, op_type_id('приход'), 3);
 ROLLBACK;
 
 -- ===================== UNIQUE =====================
@@ -69,9 +69,9 @@ BEGIN;
 INSERT INTO client (last_name, first_name, phone, email) VALUES ('Тестов', 'Тест', '+79990000000', 'ivanov@example.com');
 ROLLBACK;
 
--- @@ C12 | UNIQUE | uq_order_line_product | один товар дважды в одном заказе
+-- @@ C12 | PK | pk_product_location | товар повторно размещается в той же зоне
 BEGIN;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price) VALUES (11, 2, 14, 1, 3490);
+INSERT INTO product_location (product_id, warehouse_id, zone_no, cell) VALUES (1, 1, 1, 'A-09-09');
 ROLLBACK;
 
 -- @@ C13 | UNIQUE | uq_storage_zone_name | повторное название зоны на складе
@@ -126,25 +126,24 @@ BEGIN;
 INSERT INTO client (last_name, first_name, phone, email) VALUES ('Тестов', 'Тест', '+79990000001', 'mail.example.com');
 ROLLBACK;
 
--- @@ C23 | CHECK | chk_batch_line_no | номер позиции партии 0 (черновик поставки П-1004)
+-- @@ C23 | FK (составной) | fk_product_location_zone | размещение в несуществующей зоне склада
 BEGIN;
-INSERT INTO batch (supply_id, line_no, product_id, quantity, purchase_price) VALUES (10, 0, 1, 1, 100);
+INSERT INTO product_location (product_id, warehouse_id, zone_no) VALUES (1, 1, 9);
 ROLLBACK;
 
--- @@ C24 | CHECK (Б6) | chk_batch_quantity | количество в партии 0
+-- @@ C24 | CHECK (Б6) | chk_supply_item_quantity | количество товара в поставке 0 (черновик П-1004)
 BEGIN;
-INSERT INTO batch (supply_id, line_no, product_id, quantity, purchase_price) VALUES (10, 3, 1, 0, 100);
+INSERT INTO supply_item (supply_id, product_id, quantity, purchase_price) VALUES (10, 1, 0, 100);
 ROLLBACK;
 
--- @@ C25 | CHECK | chk_batch_price | отрицательная цена закупки
+-- @@ C25 | CHECK | chk_supply_item_price | отрицательная цена закупки
 BEGIN;
-INSERT INTO batch (supply_id, line_no, product_id, quantity, purchase_price) VALUES (10, 3, 1, 1, -1);
+INSERT INTO supply_item (supply_id, product_id, quantity, purchase_price) VALUES (10, 1, 1, -1);
 ROLLBACK;
 
--- @@ C26 | CHECK | chk_batch_zone_pair | указан склад зоны без номера зоны
+-- @@ C26 | PK | pk_supply_item | один товар дважды в одной поставке
 BEGIN;
-INSERT INTO batch (supply_id, line_no, product_id, quantity, purchase_price, zone_warehouse_id)
-VALUES (10, 3, 1, 1, 100, 3);
+INSERT INTO supply_item (supply_id, product_id, quantity, purchase_price) VALUES (10, 3, 5, 3150);
 ROLLBACK;
 
 -- @@ C27 | CHECK (Б11) | chk_order_shipped_after_created | дата отгрузки раньше даты заказа
@@ -153,43 +152,45 @@ UPDATE customer_order SET status_id = status_id('отгружен'), shipped_at 
 WHERE order_no = 'З-0009';
 ROLLBACK;
 
--- @@ C28 | CHECK | chk_order_line_no | номер позиции заказа 0
+-- @@ C28 | FK (составной) | fk_movement_order_item | отгрузка товара, которого нет в заказе
 BEGIN;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price) VALUES (11, 0, 12, 1, 1990);
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id, order_id)
+VALUES (1, 2, 1, -1, op_type_id('отгрузка'), 3, 9);
 ROLLBACK;
 
--- @@ C29 | CHECK (Б6) | chk_order_line_quantity | количество в строке заказа 0
+-- @@ C29 | CHECK (Б6) | chk_order_item_quantity | количество товара в заказе 0
 BEGIN;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price) VALUES (11, 2, 12, 0, 1990);
+INSERT INTO order_item (order_id, product_id, quantity, sale_price) VALUES (11, 12, 0, 1990);
 ROLLBACK;
 
--- @@ C30 | CHECK | chk_order_line_price | отрицательная цена продажи
+-- @@ C30 | CHECK | chk_order_item_price | отрицательная цена продажи
 BEGIN;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price) VALUES (11, 2, 12, 1, -5);
+INSERT INTO order_item (order_id, product_id, quantity, sale_price) VALUES (11, 12, 1, -5);
 ROLLBACK;
 
 -- @@ C31 | CHECK | chk_movement_quantity | движение с нулевым количеством
 BEGIN;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id)
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id)
 VALUES (1, 2, 1, 0, op_type_id('корректировка'), 3);
 ROLLBACK;
 
--- @@ C32 | CHECK | chk_movement_order_pair | указан заказ без номера позиции
+-- @@ C32 | NOT NULL | stock_movement.supply_id | движение без указания поставки (неизвестно, чей товар)
 BEGIN;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id, order_id)
-VALUES (2, 2, 1, -1, op_type_id('отгрузка'), 3, 9);
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id)
+VALUES (NULL, 2, 1, -1, op_type_id('списание'), 6);
 ROLLBACK;
 
 -- ===================== Бизнес-правила (триггеры) =====================
--- @@ C33 | Триггер (Б1) | chk_batch_stock_nonneg | списание больше остатка партии
+-- @@ C33 | Триггер (Б1) | chk_stock_nonneg | списание больше остатка
+-- лампы настольной из поставки 6 на Складе Север осталось 8 шт.
 BEGIN;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id, comment)
-VALUES (6, 3, 1, -9, op_type_id('списание'), 6, 'Брак');
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id, comment)
+VALUES (6, 14, 1, -9, op_type_id('списание'), 6, 'Брак');
 ROLLBACK;
 
--- @@ C34 | Триггер (Б2) | order_line_check | заказ больше доступного остатка
+-- @@ C34 | Триггер (Б2) | order_item_check | заказ больше доступного остатка
 BEGIN;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price) VALUES (11, 2, 3, 100, 5990);
+INSERT INTO order_item (order_id, product_id, quantity, sale_price) VALUES (11, 3, 100, 5990);
 ROLLBACK;
 
 -- @@ C35 | Триггер (Б3) | order_check | переход «новый» → «отгружен» без сборки
@@ -217,29 +218,29 @@ BEGIN;
 INSERT INTO employee (personnel_no, last_name, first_name, position_id) VALUES ('K-099', 'Тестов', 'Тест', 2);
 ROLLBACK;
 
--- @@ C40 | Триггер (Б12) | movement_before | отгрузка из просроченной партии
+-- @@ C40 | Триггер (Б12) | movement_before | отгрузка просроченного товара
 BEGIN;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price) VALUES (11, 2, 6, 1, 1600);
+INSERT INTO order_item (order_id, product_id, quantity, sale_price) VALUES (11, 6, 1, 1600);
 UPDATE customer_order SET status_id = status_id('собран') WHERE order_no = 'З-0011';
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id, order_id, order_line_no)
-VALUES (3, 1, 1, -1, op_type_id('отгрузка'), 3, 11, 2);
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id, order_id)
+VALUES (3, 6, 1, -1, op_type_id('отгрузка'), 3, 11);
 ROLLBACK;
 
 -- @@ C41 | Триггер (Б14) | movement_before | списание с положительным количеством
 BEGIN;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id)
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id)
 VALUES (1, 2, 1, 5, op_type_id('списание'), 6);
 ROLLBACK;
 
--- @@ C42 | Триггер (Б15) | movement_before | отгрузка без ссылки на строку заказа
+-- @@ C42 | Триггер (Б15) | movement_before | отгрузка без ссылки на заказ
 BEGIN;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id)
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id)
 VALUES (1, 2, 1, -1, op_type_id('отгрузка'), 3);
 ROLLBACK;
 
 -- @@ C43 | Отложенный триггер (Б16) | movement_pair | перемещение без парного движения
 BEGIN;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id)
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id)
 VALUES (1, 2, 1, -1, op_type_id('перемещение'), 3);
 SET CONSTRAINTS movement_pair IMMEDIATE;
 ROLLBACK;
@@ -253,6 +254,6 @@ ROLLBACK;
 -- @@ C45 | GRANT/REVOKE | роль wh_manager | менеджер пытается внести движение товара
 BEGIN;
 SET LOCAL ROLE wh_manager;
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, employee_id)
+INSERT INTO stock_movement (supply_id, product_id, warehouse_id, quantity, op_type_id, employee_id)
 VALUES (1, 2, 1, -1, op_type_id('списание'), 1);
 ROLLBACK;

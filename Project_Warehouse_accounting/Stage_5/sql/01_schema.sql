@@ -57,7 +57,7 @@ CREATE TABLE operation_type (
     op_type_id          SMALLINT GENERATED ALWAYS AS IDENTITY,
     name                VARCHAR(30) NOT NULL,
     sign                SMALLINT NOT NULL,
-    requires_order_line BOOLEAN NOT NULL DEFAULT false,
+    requires_order BOOLEAN NOT NULL DEFAULT false,
     is_paired           BOOLEAN NOT NULL DEFAULT false,
     CONSTRAINT pk_operation_type      PRIMARY KEY (op_type_id),
     CONSTRAINT uq_operation_type_name UNIQUE (name),
@@ -177,28 +177,34 @@ CREATE TABLE supply (
                                      ON UPDATE CASCADE ON DELETE RESTRICT
 );
 
-CREATE TABLE batch (                                                    -- слабая сущность «Партия»
-    supply_id         INTEGER  NOT NULL,
-    line_no           SMALLINT NOT NULL,
-    product_id        INTEGER  NOT NULL,
-    quantity          NUMERIC(12,3) NOT NULL,
-    purchase_price    NUMERIC(12,2) NOT NULL,
-    expires_on        DATE,
-    zone_warehouse_id INTEGER,
-    zone_no           SMALLINT,
-    cell              VARCHAR(20),
-    CONSTRAINT pk_batch            PRIMARY KEY (supply_id, line_no),
-    CONSTRAINT fk_batch_supply     FOREIGN KEY (supply_id) REFERENCES supply
-                                   ON UPDATE CASCADE ON DELETE CASCADE,
-    CONSTRAINT fk_batch_product    FOREIGN KEY (product_id) REFERENCES product
-                                   ON UPDATE CASCADE ON DELETE RESTRICT,
-    CONSTRAINT fk_batch_zone       FOREIGN KEY (zone_warehouse_id, zone_no) REFERENCES storage_zone
-                                   ON UPDATE CASCADE ON DELETE SET NULL,
-    CONSTRAINT chk_batch_line_no   CHECK (line_no > 0),
-    CONSTRAINT chk_batch_quantity  CHECK (quantity > 0),                                -- Б6
-    CONSTRAINT chk_batch_price     CHECK (purchase_price >= 0),
-    CONSTRAINT chk_batch_zone_pair CHECK ((zone_warehouse_id IS NULL) = (zone_no IS NULL))
+CREATE TABLE supply_item (                                              -- связь M:N «Поставка – Товар»
+    supply_id      INTEGER NOT NULL,
+    product_id     INTEGER NOT NULL,
+    quantity       NUMERIC(12,3) NOT NULL,
+    purchase_price NUMERIC(12,2) NOT NULL,
+    expires_on     DATE,
+    CONSTRAINT pk_supply_item          PRIMARY KEY (supply_id, product_id),
+    CONSTRAINT fk_supply_item_supply   FOREIGN KEY (supply_id) REFERENCES supply
+                                       ON UPDATE CASCADE ON DELETE CASCADE,
+    CONSTRAINT fk_supply_item_product  FOREIGN KEY (product_id) REFERENCES product
+                                       ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT chk_supply_item_quantity CHECK (quantity > 0),                          -- Б6
+    CONSTRAINT chk_supply_item_price    CHECK (purchase_price >= 0)
 );
+COMMENT ON TABLE supply_item IS 'Состав поставки: связь M:N Поставка – Товар с атрибутами количество, цена, срок';
+
+CREATE TABLE product_location (                                         -- связь M:N «Товар – Зона хранения»
+    product_id   INTEGER  NOT NULL,
+    warehouse_id INTEGER  NOT NULL,
+    zone_no      SMALLINT NOT NULL,
+    cell         VARCHAR(20),
+    CONSTRAINT pk_product_location         PRIMARY KEY (product_id, warehouse_id, zone_no),
+    CONSTRAINT fk_product_location_product FOREIGN KEY (product_id) REFERENCES product
+                                           ON UPDATE CASCADE ON DELETE CASCADE,
+    CONSTRAINT fk_product_location_zone    FOREIGN KEY (warehouse_id, zone_no) REFERENCES storage_zone
+                                           ON UPDATE CASCADE ON DELETE CASCADE
+);
+COMMENT ON TABLE product_location IS 'Размещение товара: в какой зоне и ячейке склада хранится товар';
 
 CREATE TABLE customer_order (                                           -- «order» — зарезервированное слово
     order_id     INTEGER GENERATED ALWAYS AS IDENTITY,
@@ -222,39 +228,38 @@ CREATE TABLE customer_order (                                           -- «ord
     CONSTRAINT chk_order_shipped_after_created CHECK (shipped_at >= created_at)   -- Б11
 );
 
-CREATE TABLE order_line (                                               -- слабая сущность
-    order_id   INTEGER  NOT NULL,
-    line_no    SMALLINT NOT NULL,
-    product_id INTEGER  NOT NULL,
+CREATE TABLE order_item (                                               -- связь M:N «Заказ – Товар»
+    order_id   INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
     quantity   NUMERIC(12,3) NOT NULL,
     sale_price NUMERIC(12,2) NOT NULL,
-    CONSTRAINT pk_order_line            PRIMARY KEY (order_id, line_no),
-    CONSTRAINT uq_order_line_product    UNIQUE (order_id, product_id),
-    CONSTRAINT fk_order_line_order      FOREIGN KEY (order_id) REFERENCES customer_order
+    CONSTRAINT pk_order_item            PRIMARY KEY (order_id, product_id),
+    CONSTRAINT fk_order_item_order      FOREIGN KEY (order_id) REFERENCES customer_order
                                         ON UPDATE CASCADE ON DELETE CASCADE,
-    CONSTRAINT fk_order_line_product    FOREIGN KEY (product_id) REFERENCES product
+    CONSTRAINT fk_order_item_product    FOREIGN KEY (product_id) REFERENCES product
                                         ON UPDATE CASCADE ON DELETE RESTRICT,
-    CONSTRAINT chk_order_line_no        CHECK (line_no > 0),
-    CONSTRAINT chk_order_line_quantity  CHECK (quantity > 0),                         -- Б6
-    CONSTRAINT chk_order_line_price     CHECK (sale_price >= 0)
+    CONSTRAINT chk_order_item_quantity  CHECK (quantity > 0),                          -- Б6
+    CONSTRAINT chk_order_item_price     CHECK (sale_price >= 0)
 );
+COMMENT ON TABLE order_item IS 'Состав заказа: связь M:N Заказ – Товар с атрибутами количество, цена';
 
 CREATE TABLE stock_movement (
     movement_id        BIGINT GENERATED ALWAYS AS IDENTITY,
-    supply_id          INTEGER  NOT NULL,
-    batch_line_no      SMALLINT NOT NULL,
+    product_id         INTEGER  NOT NULL,
     warehouse_id       INTEGER  NOT NULL,
+    supply_id          INTEGER  NOT NULL,
     quantity           NUMERIC(12,3) NOT NULL,
     op_type_id         SMALLINT NOT NULL,
     op_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     employee_id        INTEGER  NOT NULL,
     order_id           INTEGER,
-    order_line_no      SMALLINT,
     paired_movement_id BIGINT,
     comment            TEXT,
     CONSTRAINT pk_stock_movement          PRIMARY KEY (movement_id),
     CONSTRAINT uq_movement_paired         UNIQUE (paired_movement_id),               -- Б16
-    CONSTRAINT fk_movement_batch          FOREIGN KEY (supply_id, batch_line_no) REFERENCES batch
+    CONSTRAINT fk_movement_product        FOREIGN KEY (product_id) REFERENCES product
+                                          ON UPDATE CASCADE ON DELETE RESTRICT,
+    CONSTRAINT fk_movement_supply_item    FOREIGN KEY (supply_id, product_id) REFERENCES supply_item
                                           ON UPDATE CASCADE ON DELETE RESTRICT,
     CONSTRAINT fk_movement_warehouse      FOREIGN KEY (warehouse_id) REFERENCES warehouse
                                           ON UPDATE CASCADE ON DELETE RESTRICT,
@@ -262,51 +267,48 @@ CREATE TABLE stock_movement (
                                           ON UPDATE CASCADE ON DELETE RESTRICT,
     CONSTRAINT fk_movement_employee       FOREIGN KEY (employee_id) REFERENCES employee
                                           ON UPDATE CASCADE ON DELETE RESTRICT,
-    CONSTRAINT fk_movement_order_line     FOREIGN KEY (order_id, order_line_no) REFERENCES order_line
+    CONSTRAINT fk_movement_order_item     FOREIGN KEY (order_id, product_id) REFERENCES order_item
                                           ON UPDATE CASCADE ON DELETE RESTRICT,
     CONSTRAINT fk_movement_paired         FOREIGN KEY (paired_movement_id) REFERENCES stock_movement
                                           ON UPDATE CASCADE ON DELETE RESTRICT,
-    CONSTRAINT chk_movement_quantity      CHECK (quantity <> 0),
-    CONSTRAINT chk_movement_order_pair    CHECK ((order_id IS NULL) = (order_line_no IS NULL))
+    CONSTRAINT chk_movement_quantity      CHECK (quantity <> 0)
 );
 
 -- ---------------------------------------------------------------------
--- Физическая денормализация (этап 4): текущий остаток партии на складе.
+-- Физическая денормализация (этап 4): текущий остаток товара каждой поставки на складе.
 -- Ведётся только триггером на stock_movement, вручную не изменяется.
 -- ---------------------------------------------------------------------
-CREATE TABLE batch_stock (
-    supply_id    INTEGER  NOT NULL,
-    line_no      SMALLINT NOT NULL,
-    warehouse_id INTEGER  NOT NULL,
-    product_id   INTEGER  NOT NULL,          -- копия batch.product_id для быстрых агрегатов
+CREATE TABLE stock (
+    supply_id    INTEGER NOT NULL,
+    product_id   INTEGER NOT NULL,
+    warehouse_id INTEGER NOT NULL,
     quantity     NUMERIC(12,3) NOT NULL,
-    CONSTRAINT pk_batch_stock          PRIMARY KEY (supply_id, line_no, warehouse_id),
-    CONSTRAINT fk_batch_stock_batch    FOREIGN KEY (supply_id, line_no) REFERENCES batch ON DELETE RESTRICT,
-    CONSTRAINT fk_batch_stock_wh       FOREIGN KEY (warehouse_id) REFERENCES warehouse ON DELETE RESTRICT,
-    CONSTRAINT fk_batch_stock_product  FOREIGN KEY (product_id) REFERENCES product ON DELETE RESTRICT,
-    CONSTRAINT chk_batch_stock_nonneg  CHECK (quantity >= 0)                          -- Б1
+    CONSTRAINT pk_stock              PRIMARY KEY (supply_id, product_id, warehouse_id),
+    CONSTRAINT fk_stock_supply_item  FOREIGN KEY (supply_id, product_id) REFERENCES supply_item ON DELETE RESTRICT,
+    CONSTRAINT fk_stock_wh           FOREIGN KEY (warehouse_id) REFERENCES warehouse ON DELETE RESTRICT,
+    CONSTRAINT chk_stock_nonneg      CHECK (quantity >= 0)                            -- Б1
 );
-COMMENT ON TABLE batch_stock IS 'Остаток партии на складе = SUM(stock_movement.quantity); ведётся триггером';
+COMMENT ON TABLE stock IS 'Остаток = SUM(stock_movement.quantity) по (поставка, товар, склад); ведётся триггером';
 
 -- ---------------------------------------------------------------------
 -- Индексы (PK и UNIQUE индексируются автоматически)
 -- ---------------------------------------------------------------------
 -- П1, П3, П5: остатки по товару и складу; INCLUDE позволяет index-only scan
-CREATE INDEX ix_batch_stock_product_wh ON batch_stock (product_id, warehouse_id) INCLUDE (quantity)
+CREATE INDEX ix_stock_product_wh ON stock (product_id, warehouse_id) INCLUDE (quantity)
     WHERE quantity > 0;
 -- П1: товары категории
 CREATE INDEX ix_product_category ON product (category_id);
 -- П1: поиск по части названия товара
 CREATE INDEX ix_product_name_trgm ON product USING gin (name public.gin_trgm_ops);
--- Б5 (FIFO), история партий товара
-CREATE INDEX ix_batch_product ON batch (product_id);
+-- Б5 (FIFO), история поступлений товара; FK supply_item.product_id
+CREATE INDEX ix_supply_item_product ON supply_item (product_id);
 -- П3: резерв считается только по незакрытым заказам (shipped_at IS NULL)
 CREATE INDEX ix_order_open ON customer_order (warehouse_id) INCLUDE (status_id) WHERE shipped_at IS NULL;
 CREATE INDEX ix_order_client ON customer_order (client_id);
-CREATE INDEX ix_order_line_product ON order_line (product_id);
--- Журнал движений: история партии (FK, Б1), отгрузки по заказу (FK, Б15)
-CREATE INDEX ix_movement_batch ON stock_movement (supply_id, batch_line_no);
-CREATE INDEX ix_movement_order_line ON stock_movement (order_id, order_line_no) WHERE order_id IS NOT NULL;
+CREATE INDEX ix_order_item_product ON order_item (product_id);
+-- Журнал движений: история поступления (FK, Б1), отгрузки по заказу (FK, Б15)
+CREATE INDEX ix_movement_supply_item ON stock_movement (supply_id, product_id);
+CREATE INDEX ix_movement_order_item ON stock_movement (order_id, product_id) WHERE order_id IS NOT NULL;
 -- П4: отчёт по движениям за период — журнал пишется по возрастанию времени
 CREATE INDEX ix_movement_op_at_brin ON stock_movement USING brin (op_at);
 -- Приёмки склада за период; FK supply.supplier_id уже покрыт UNIQUE (supplier_id, supply_no)
@@ -315,5 +317,5 @@ CREATE INDEX ix_supply_warehouse_date ON supply (warehouse_id, supply_date);
 -- ---------------------------------------------------------------------
 -- Хранение: запас места на странице для часто обновляемых таблиц
 -- ---------------------------------------------------------------------
-ALTER TABLE batch_stock    SET (fillfactor = 85);   -- обновляется при каждом движении товара
+ALTER TABLE stock          SET (fillfactor = 85);   -- обновляется при каждом движении товара
 ALTER TABLE customer_order SET (fillfactor = 90);   -- статус меняется 2–3 раза за жизнь заказа

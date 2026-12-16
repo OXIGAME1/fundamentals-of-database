@@ -21,15 +21,15 @@ RETURNING p.sku, p.min_stock AS new_min_stock;
 COMMIT;
 
 -- @@ D2 | DELETE с каскадом | удалить черновик поставки П-1004 вместе с её позициями
--- Задача: поставка не состоялась — черновик удаляется, его строки удаляются по ON DELETE CASCADE.
+-- Задача: поставка не состоялась — черновик удаляется, его состав удаляется по ON DELETE CASCADE.
 BEGIN;
-SELECT s.supply_no, s.is_posted, COUNT(b.line_no) AS lines      -- контрольный SELECT
-FROM supply s LEFT JOIN batch b ON b.supply_id = s.supply_id
+SELECT s.supply_no, s.is_posted, COUNT(i.product_id) AS items   -- контрольный SELECT
+FROM supply s LEFT JOIN supply_item i ON i.supply_id = s.supply_id
 WHERE s.supply_no = 'П-1004' AND NOT s.is_posted
 GROUP BY s.supply_no, s.is_posted;
 DELETE FROM supply WHERE supply_no = 'П-1004' AND NOT is_posted
 RETURNING supply_no, supply_date;
-SELECT COUNT(*) AS batches_left FROM batch WHERE supply_id = 10;  -- позиции удалены каскадом
+SELECT COUNT(*) AS items_left FROM supply_item WHERE supply_id = 10;  -- позиции удалены каскадом
 COMMIT;
 
 -- @@ D3 | Откат транзакции | попытка удалить проведённую поставку

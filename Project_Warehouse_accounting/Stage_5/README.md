@@ -4,8 +4,9 @@
 ### Папка sql
 | Файл | Содержимое |
 |---|---|
+| `video_3_zaprosa.sql` | Три запроса для видео-демонстрации (поиск товара, FIFO, проверка ограничения) |
 | `00_install_all.sql` | Всё для создания базы одним файлом (01–04) — удобно для pgAdmin |
-| `01_schema.sql` | DDL: 18 таблиц, 82 именованных ограничения (PK, FK, UNIQUE, CHECK), индексы |
+| `01_schema.sql` | DDL: 19 таблиц, 79 именованных ограничений (PK, FK, UNIQUE, CHECK), индексы |
 | `02_logic.sql` | Триггеры бизнес-правил Б1–Б17 и функции операций склада (приёмка, отгрузка по FIFO, перемещение, поиск) |
 | `03_views_roles.sql` | Представления (VIEW) для отчётов, роли и права (GRANT/REVOKE) |
 | `04_seed.sql` | Начальные данные: все значения справочников, NULL и граничные случаи |
@@ -31,13 +32,13 @@ psql -d warehouse -f 07_dml_export.sql
 ### Скриншоты выполнения (pgAdmin 4, PostgreSQL 17)
 | | |
 |---|---|
-| Установка базы и структура | ![](screenshots/01_install.jpg) |
-| Данные таблицы product | ![](screenshots/02_product_data.jpg) |
+| Установка базы и структура (19 таблиц) | ![](screenshots/01_install.jpg) |
+| Таблица-связка M:N supply_item | ![](screenshots/02_supply_item.jpg) |
 | Q1. Поиск доступных товаров (П1) | ![](screenshots/03_q1_search.jpg) |
 | Q4. Низкие остатки (П5) | ![](screenshots/04_q4_low_stock.jpg) |
-| Q6. История партии, FIFO (Б5) | ![](screenshots/05_q6_fifo.jpg) |
-| Q9. EXISTS / NOT EXISTS | ![](screenshots/06_q9_exists.jpg) |
-| C3. Нарушение FK | ![](screenshots/07_c3_fk.jpg) |
-| C7. Нарушение UNIQUE | ![](screenshots/08_c7_unique.jpg) |
+| Q6. История поступления, FIFO (Б5) | ![](screenshots/05_q6_fifo.jpg) |
+| Q13. NOT EXISTS по связи M:N | ![](screenshots/06_q13_not_exists.jpg) |
+| C2. Составной PK pk_order_item | ![](screenshots/07_c2_pk.jpg) |
+| C6. Составной FK fk_movement_supply_item | ![](screenshots/08_c6_fk.jpg) |
 | C24. Нарушение CHECK | ![](screenshots/09_c24_check.jpg) |
 | C33. Триггер бизнес-правила Б1 | ![](screenshots/10_c33_trigger_b1.jpg) |

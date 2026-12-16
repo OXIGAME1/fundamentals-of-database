@@ -5,7 +5,7 @@
 --   createdb warehouse_load
 --   psql -d warehouse_load -f 01_schema.sql -f 02_logic.sql -f 03_views_roles.sql -f 04_seed.sql -f 08_load_test.sql
 -- Для скорости массовая загрузка идёт с отключёнными триггерами
--- (session_replication_role = replica), остатки batch_stock затем
+-- (session_replication_role = replica), остатки stock затем
 -- пересчитываются из журнала одним запросом.
 -- =====================================================================
 SET search_path TO warehouse;
@@ -30,60 +30,61 @@ SELECT 'Клиент' || g, 'Имя', '+79' || lpad(g::text, 9, '0') FROM genera
 INSERT INTO employee (personnel_no, last_name, first_name, position_id, warehouse_id)
 SELECT 'K-' || lpad(g::text, 3, '0'), 'Кладовщик' || g, 'Имя', 2, 1 + g % 8 FROM generate_series(10, 30) g;
 
--- 12 000 поставок × 10 позиций = 120 000 партий за 5 лет
+-- 12 000 поставок × 10 товаров ≈ 120 000 позиций состава поставок за 5 лет
 INSERT INTO supply (supply_no, supply_date, supplier_id, warehouse_id, employee_id, is_posted)
 SELECT 'L-' || g, date '2021-12-01' + (g * 1826 / 12000), 1 + g % 300, 1 + g % 8, 2, true
 FROM generate_series(1, 12000) g;
-INSERT INTO batch (supply_id, line_no, product_id, quantity, purchase_price, expires_on)
-SELECT s.supply_id, l, 1 + abs(hashint4(s.supply_id * 10 + l)) % 20000, 1000, 100 + l, NULL
-FROM supply s, generate_series(1, 10) l WHERE s.supply_no LIKE 'L-%';
+INSERT INTO supply_item (supply_id, product_id, quantity, purchase_price, expires_on)
+SELECT s.supply_id, 1 + abs(hashint4(s.supply_id * 10 + l)) % 20000, 1000, 100 + l, NULL
+FROM supply s, generate_series(1, 10) l WHERE s.supply_no LIKE 'L-%'
+ON CONFLICT DO NOTHING;                               -- редкие совпадения товара в одной поставке
 
--- 600 000 заказов, 1 500 000 строк; последние 300 заказов активные (новый/собран)
+-- 600 000 заказов, ≈ 1 500 000 позиций; последние 300 заказов активные (новый/собран)
 INSERT INTO customer_order (order_no, created_at, shipped_at, client_id, warehouse_id, employee_id, status_id)
 SELECT 'O-' || g, ts, CASE WHEN g <= 599700 THEN ts + interval '1 day' END,
        1 + g % 50000, 1 + g % 8, 1,
        CASE WHEN g <= 599700 THEN status_id('отгружен') WHEN g % 2 = 0 THEN status_id('новый') ELSE status_id('собран') END
 FROM (SELECT g, timestamptz '2021-12-01' + (g * interval '263 seconds') AS ts FROM generate_series(1, 600000) g) x;
-INSERT INTO order_line (order_id, line_no, product_id, quantity, sale_price)
-SELECT o.order_id, l, 1 + abs(hashint4(o.order_id * 3 + l)) % 20000, 1, 500
+INSERT INTO order_item (order_id, product_id, quantity, sale_price)
+SELECT o.order_id, 1 + abs(hashint4(o.order_id * 3 + l)) % 20000, 1, 500
 FROM customer_order o, generate_series(1, 3) l
 WHERE o.order_no LIKE 'O-%' AND (l <= 2 OR o.order_id % 2 = 0)
 ON CONFLICT DO NOTHING;                               -- редкие совпадения товара в одном заказе
 
--- Журнал: 120 000 приходов + отгрузки по строкам отгруженных заказов + корректировки ≈ 3 000 000
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, op_at, employee_id, comment)
-SELECT b.supply_id, b.line_no, s.warehouse_id, b.quantity, op_type_id('приход'), s.supply_date, 2, 'load'
-FROM batch b JOIN supply s USING (supply_id) WHERE s.supply_no LIKE 'L-%';
+-- Журнал: 120 000 приходов + отгрузки по позициям отгруженных заказов + корректировки ≈ 3 000 000
+INSERT INTO stock_movement (product_id, warehouse_id, supply_id, quantity, op_type_id, op_at, employee_id, comment)
+SELECT i.product_id, s.warehouse_id, i.supply_id, i.quantity, op_type_id('приход'), s.supply_date, 2, 'load'
+FROM supply_item i JOIN supply s USING (supply_id) WHERE s.supply_no LIKE 'L-%';
 
--- отгрузка: каждая строка отгруженного заказа списывается из партии того же товара
-WITH pb AS (SELECT DISTINCT ON (product_id) product_id, supply_id, line_no
-            FROM batch WHERE supply_id > 10 ORDER BY product_id, supply_id)
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, op_at, employee_id, order_id, order_line_no)
-SELECT pb.supply_id, pb.line_no, o.warehouse_id, -l.quantity, op_type_id('отгрузка'), o.shipped_at, 2, l.order_id, l.line_no
-FROM order_line l JOIN customer_order o USING (order_id) JOIN pb USING (product_id)
+-- отгрузка: каждая позиция отгруженного заказа списывается из первой поставки того же товара
+WITH ps AS (SELECT DISTINCT ON (product_id) product_id, supply_id
+            FROM supply_item WHERE supply_id > 10 ORDER BY product_id, supply_id)
+INSERT INTO stock_movement (product_id, warehouse_id, supply_id, quantity, op_type_id, op_at, employee_id, order_id)
+SELECT l.product_id, o.warehouse_id, ps.supply_id, -l.quantity, op_type_id('отгрузка'), o.shipped_at, 2, l.order_id
+FROM order_item l JOIN customer_order o USING (order_id) JOIN ps USING (product_id)
 WHERE o.shipped_at IS NOT NULL
 ORDER BY o.shipped_at;
 
-INSERT INTO stock_movement (supply_id, batch_line_no, warehouse_id, quantity, op_type_id, op_at, employee_id, comment)
-SELECT b.supply_id, b.line_no, s.warehouse_id, -1, op_type_id('корректировка'),
+INSERT INTO stock_movement (product_id, warehouse_id, supply_id, quantity, op_type_id, op_at, employee_id, comment)
+SELECT i.product_id, s.warehouse_id, i.supply_id, -1, op_type_id('корректировка'),
        s.supply_date + (k || ' days')::interval, 2, 'инвентаризация'
-FROM batch b JOIN supply s USING (supply_id), generate_series(1, 12) k
+FROM supply_item i JOIN supply s USING (supply_id), generate_series(1, 12) k
 WHERE s.supply_no LIKE 'L-%';
 
 SET session_replication_role = origin;
 
 -- Остатки из журнала
-TRUNCATE batch_stock;
-INSERT INTO batch_stock (supply_id, line_no, warehouse_id, product_id, quantity)
-SELECT m.supply_id, m.batch_line_no, m.warehouse_id, b.product_id, SUM(m.quantity)
-FROM stock_movement m JOIN batch b ON b.supply_id = m.supply_id AND b.line_no = m.batch_line_no
-GROUP BY m.supply_id, m.batch_line_no, m.warehouse_id, b.product_id
+TRUNCATE stock;
+INSERT INTO stock (supply_id, product_id, warehouse_id, quantity)
+SELECT m.supply_id, m.product_id, m.warehouse_id, SUM(m.quantity)
+FROM stock_movement m
+GROUP BY m.supply_id, m.product_id, m.warehouse_id
 HAVING SUM(m.quantity) >= 0;
 VACUUM ANALYZE;
 
-SELECT 'Объёмы' AS "что", (SELECT count(*) FROM product) AS product, (SELECT count(*) FROM batch) AS batch,
-       (SELECT count(*) FROM customer_order) AS orders, (SELECT count(*) FROM order_line) AS order_lines,
-       (SELECT count(*) FROM stock_movement) AS movements, (SELECT count(*) FROM batch_stock) AS batch_stock;
+SELECT 'Объёмы' AS "что", (SELECT count(*) FROM product) AS product, (SELECT count(*) FROM supply_item) AS supply_items,
+       (SELECT count(*) FROM customer_order) AS orders, (SELECT count(*) FROM order_item) AS order_items,
+       (SELECT count(*) FROM stock_movement) AS movements, (SELECT count(*) FROM stock) AS stock;
 
 -- ---------------------------------------------------------------------
 -- Замеры (EXPLAIN ANALYZE, время выполнения в конце плана)

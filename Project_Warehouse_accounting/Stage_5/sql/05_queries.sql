@@ -10,16 +10,16 @@ SET TIME ZONE 'Europe/Moscow';
 -- Задача: «Поиск товара» — клиент/менеджер выбирает категорию и склад и видит,
 -- сколько товара можно заказать прямо сейчас (остаток − резерв > 0).
 -- Приёмы: CTE, INNER JOIN, LEFT JOIN, COALESCE, фильтр и сортировка.
-WITH stock AS (
+WITH on_hand AS (
     SELECT product_id, warehouse_id, SUM(quantity) AS on_hand
-    FROM batch_stock
+    FROM stock
     WHERE quantity > 0
     GROUP BY product_id, warehouse_id
 ), reserve AS (
     SELECT l.product_id, o.warehouse_id, SUM(l.quantity) AS reserved
     FROM customer_order o
     JOIN order_status s ON s.status_id = o.status_id AND s.reserves_stock
-    JOIN order_line  l ON l.order_id  = o.order_id
+    JOIN order_item  l ON l.order_id  = o.order_id
     WHERE o.shipped_at IS NULL
     GROUP BY l.product_id, o.warehouse_id
 )
@@ -28,7 +28,7 @@ SELECT p.sku, p.name, u.code AS unit,
        st.on_hand - COALESCE(r.reserved, 0) AS available
 FROM product p
 JOIN unit  u  ON u.unit_id = p.unit_id
-JOIN stock st ON st.product_id = p.product_id
+JOIN on_hand st ON st.product_id = p.product_id
 LEFT JOIN reserve r ON r.product_id = p.product_id AND r.warehouse_id = st.warehouse_id
 WHERE p.category_id = (SELECT category_id FROM category WHERE name = 'Электроника')
   AND st.warehouse_id = (SELECT warehouse_id FROM warehouse WHERE name = 'Склад Север')
@@ -51,16 +51,16 @@ ORDER BY p.sku;
 -- @@ Q3 | Отчёт по остаткам: категории × склады
 -- Задача: «Формирование отчётов» — отчёт по остаткам (20 раз в день).
 -- Пустая категория тоже должна попасть в отчёт, поэтому LEFT JOIN.
--- Приёмы: LEFT JOIN по 3 таблицам, GROUP BY, COUNT(DISTINCT), SUM, COALESCE.
+-- Приёмы: LEFT JOIN по 4 таблицам, GROUP BY, COUNT(DISTINCT), SUM, COALESCE.
 SELECT c.name AS category,
        COALESCE(w.name, '—') AS warehouse,
-       COUNT(DISTINCT bs.product_id) AS products,
-       COALESCE(SUM(bs.quantity * b.purchase_price), 0)::NUMERIC(12,2) AS stock_value_rub
+       COUNT(DISTINCT st.product_id) AS products,
+       COALESCE(SUM(st.quantity * i.purchase_price), 0)::NUMERIC(12,2) AS stock_value_rub
 FROM category c
-LEFT JOIN product p     ON p.category_id = c.category_id
-LEFT JOIN batch_stock bs ON bs.product_id = p.product_id AND bs.quantity > 0
-LEFT JOIN batch b        ON b.supply_id = bs.supply_id AND b.line_no = bs.line_no
-LEFT JOIN warehouse w    ON w.warehouse_id = bs.warehouse_id
+LEFT JOIN product p      ON p.category_id = c.category_id
+LEFT JOIN stock st       ON st.product_id = p.product_id AND st.quantity > 0
+LEFT JOIN supply_item i  ON i.supply_id = st.supply_id AND i.product_id = st.product_id
+LEFT JOIN warehouse w    ON w.warehouse_id = st.warehouse_id
 GROUP BY c.name, w.name
 ORDER BY c.name, w.name;
 
@@ -68,15 +68,15 @@ ORDER BY c.name, w.name;
 -- Задача: дашборд для менеджеров — какие товары пора пополнить.
 -- Приёмы: LEFT JOIN, GROUP BY + HAVING, CASE для уровня срочности.
 SELECT p.sku, p.name, p.min_stock,
-       COALESCE(SUM(bs.quantity), 0) AS on_hand,
-       CASE WHEN COALESCE(SUM(bs.quantity), 0) = 0 THEN 'нет в наличии'
-            WHEN COALESCE(SUM(bs.quantity), 0) < p.min_stock / 2 THEN 'срочно'
+       COALESCE(SUM(st.quantity), 0) AS on_hand,
+       CASE WHEN COALESCE(SUM(st.quantity), 0) = 0 THEN 'нет в наличии'
+            WHEN COALESCE(SUM(st.quantity), 0) < p.min_stock / 2 THEN 'срочно'
             ELSE 'пополнить' END AS urgency
 FROM product p
-LEFT JOIN batch_stock bs ON bs.product_id = p.product_id AND bs.quantity > 0
+LEFT JOIN stock st ON st.product_id = p.product_id AND st.quantity > 0
 GROUP BY p.product_id, p.sku, p.name, p.min_stock
-HAVING COALESCE(SUM(bs.quantity), 0) < p.min_stock
-ORDER BY COALESCE(SUM(bs.quantity), 0) / NULLIF(p.min_stock, 0);  -- псевдоним нельзя использовать внутри выражения
+HAVING COALESCE(SUM(st.quantity), 0) < p.min_stock
+ORDER BY COALESCE(SUM(st.quantity), 0) / NULLIF(p.min_stock, 0);  -- псевдоним нельзя использовать внутри выражения
 
 -- @@ Q5 | Движения за период по складам и типам операций (П4)
 -- Задача: «Отчёт по движениям за период» — сколько операций и какой объём.
@@ -92,8 +92,8 @@ WHERE m.op_at >= DATE '2026-10-01' AND m.op_at < DATE '2027-01-01'
 GROUP BY w.name, t.name
 ORDER BY w.name, t.name;
 
--- @@ Q6 | История партии: журнал и остаток нарастающим итогом (Б5, FIFO)
--- Задача: «откуда и куда ушёл товар» — история движений партии наушников из
+-- @@ Q6 | История поступления: журнал и остаток нарастающим итогом (Б5, FIFO)
+-- Задача: «откуда и куда ушёл товар» — история движений наушников из
 -- первой поставки; видно, что отгрузки по FIFO сначала исчерпали её.
 -- Приёмы: оконные функции SUM() OVER и ROW_NUMBER() OVER.
 SELECT ROW_NUMBER() OVER (ORDER BY m.op_at, m.movement_id) AS n,
@@ -103,7 +103,7 @@ SELECT ROW_NUMBER() OVER (ORDER BY m.op_at, m.movement_id) AS n,
        m.order_id
 FROM stock_movement m
 JOIN operation_type t ON t.op_type_id = m.op_type_id
-WHERE m.supply_id = 1 AND m.batch_line_no = 1
+WHERE m.supply_id = 1 AND m.product_id = 1
 ORDER BY n;
 
 -- @@ Q7 | Топ-5 товаров по выручке
@@ -112,7 +112,7 @@ ORDER BY n;
 SELECT p.sku, p.name,
        SUM(l.quantity) AS sold_qty,
        SUM(l.quantity * l.sale_price)::NUMERIC(12,2) AS revenue
-FROM order_line l
+FROM order_item l
 JOIN customer_order o ON o.order_id = l.order_id
 JOIN order_status s   ON s.status_id = o.status_id AND s.name = 'отгружен'
 JOIN product p        ON p.product_id = l.product_id
@@ -125,7 +125,7 @@ LIMIT 5;
 -- Приёмы: CTE с суммой заказа, LEFT JOIN, COUNT, AVG, ROUND, COUNT FILTER.
 WITH order_total AS (
     SELECT order_id, SUM(quantity * sale_price) AS total
-    FROM order_line GROUP BY order_id
+    FROM order_item GROUP BY order_id
 )
 SELECT e.last_name || ' ' || e.first_name AS manager,
        COUNT(o.order_id) AS orders,
@@ -155,20 +155,21 @@ WHERE EXISTS (SELECT 1 FROM customer_order o
               WHERE o.client_id = c.client_id AND s.name = 'отменён')
 ORDER BY segment, client;
 
--- @@ Q10 | Сроки годности партий на складах (Б12)
--- Задача: контроль просрочки — какие партии нельзя отгружать и какие скоро истекут.
--- Приёмы: арифметика дат, CASE, JOIN по 4 таблицам, фильтр IS NOT NULL.
-SELECT w.name AS warehouse, p.name AS product, bs.supply_id || '/' || bs.line_no AS batch,
-       bs.quantity, b.expires_on - CURRENT_DATE AS days_left,
-       CASE WHEN b.expires_on < CURRENT_DATE THEN 'просрочена'
-            WHEN b.expires_on < CURRENT_DATE + 30 THEN 'истекает < 30 дн.'
+-- @@ Q10 | Сроки годности товара на складах (Б12)
+-- Задача: контроль просрочки — товар каких поставок нельзя отгружать и что скоро истечёт.
+-- Приёмы: арифметика дат, CASE, JOIN по 5 таблицам, фильтр IS NOT NULL.
+SELECT w.name AS warehouse, p.name AS product, s.supply_no,
+       st.quantity, i.expires_on - CURRENT_DATE AS days_left,
+       CASE WHEN i.expires_on < CURRENT_DATE THEN 'просрочен'
+            WHEN i.expires_on < CURRENT_DATE + 30 THEN 'истекает < 30 дн.'
             ELSE 'в норме' END AS state
-FROM batch_stock bs
-JOIN batch b     ON b.supply_id = bs.supply_id AND b.line_no = bs.line_no
-JOIN product p   ON p.product_id = b.product_id
-JOIN warehouse w ON w.warehouse_id = bs.warehouse_id
-WHERE bs.quantity > 0 AND b.expires_on IS NOT NULL
-ORDER BY b.expires_on
+FROM stock st
+JOIN supply_item i ON i.supply_id = st.supply_id AND i.product_id = st.product_id
+JOIN supply s      ON s.supply_id = st.supply_id
+JOIN product p     ON p.product_id = st.product_id
+JOIN warehouse w   ON w.warehouse_id = st.warehouse_id
+WHERE st.quantity > 0 AND i.expires_on IS NOT NULL
+ORDER BY i.expires_on
 LIMIT 8;
 
 -- @@ Q11 | Заказы в работе: состав, сумма, ответственные
@@ -176,13 +177,13 @@ LIMIT 8;
 -- Приёмы: JOIN по 5 таблицам, IN, GROUP BY, string_agg, ORDER BY.
 SELECT o.order_no, s.name AS status, w.name AS warehouse,
        c.last_name || ' ' || c.first_name AS client,
-       string_agg(p.sku || ' × ' || l.quantity, ', ' ORDER BY l.line_no) AS lines,
+       string_agg(p.sku || ' × ' || l.quantity, ', ' ORDER BY p.sku) AS items,
        SUM(l.quantity * l.sale_price)::NUMERIC(12,2) AS total
 FROM customer_order o
 JOIN order_status s ON s.status_id = o.status_id
 JOIN warehouse w    ON w.warehouse_id = o.warehouse_id
 JOIN client c       ON c.client_id = o.client_id
-JOIN order_line l   ON l.order_id = o.order_id
+JOIN order_item l   ON l.order_id = o.order_id
 JOIN product p      ON p.product_id = l.product_id
 WHERE s.name IN ('новый', 'собран')
 GROUP BY o.order_id, o.order_no, s.name, w.name, c.last_name, c.first_name
@@ -201,19 +202,19 @@ FROM customer_order o JOIN order_status s ON s.status_id = o.status_id
 WHERE o.created_at >= DATE '2026-11-28' AND o.created_at < DATE '2026-12-07'
 ORDER BY doc_date;
 
--- @@ Q13 | Неразмещённые партии с остатком
--- Задача: «Размещение товара» — кладовщику показываются партии, которые ещё
--- не разложены по зонам хранения.
--- Приёмы: IS NULL, JOIN, сортировка по дате поставки.
-SELECT w.name AS warehouse, s.supply_no, b.line_no, p.name AS product, bs.quantity, s.supply_date
-FROM batch b
-JOIN supply s       ON s.supply_id = b.supply_id
-JOIN product p      ON p.product_id = b.product_id
-JOIN batch_stock bs ON bs.supply_id = b.supply_id AND bs.line_no = b.line_no
-                   AND bs.warehouse_id = s.warehouse_id AND bs.quantity > 0
-JOIN warehouse w    ON w.warehouse_id = s.warehouse_id
-WHERE b.zone_warehouse_id IS NULL
-ORDER BY s.supply_date, s.supply_no, b.line_no;
+-- @@ Q13 | Товары с остатком, не размещённые в зонах склада
+-- Задача: «Размещение товара» — кладовщику показываются товары, которые лежат
+-- на складе, но не закреплены ни за одной зоной хранения.
+-- Приёмы: агрегат по остаткам, NOT EXISTS по таблице-связке M:N, сортировка.
+SELECT w.name AS warehouse, p.sku, p.name AS product, SUM(st.quantity) AS on_hand
+FROM stock st
+JOIN product p   ON p.product_id = st.product_id
+JOIN warehouse w ON w.warehouse_id = st.warehouse_id
+WHERE st.quantity > 0
+  AND NOT EXISTS (SELECT 1 FROM product_location pl
+                  WHERE pl.product_id = st.product_id AND pl.warehouse_id = st.warehouse_id)
+GROUP BY w.name, p.sku, p.name
+ORDER BY w.name, p.sku;
 
 -- @@ Q14 | Рейтинг поставщиков по сумме закупок
 -- Задача: отчёт по закупкам — у кого закупаем больше всего и какая доля.
@@ -223,10 +224,10 @@ SELECT supplier, supplies, purchase_sum,
        ROUND(100.0 * purchase_sum / SUM(purchase_sum) OVER (), 1) AS share_pct
 FROM (
     SELECT sp.name AS supplier, COUNT(DISTINCT s.supply_id) AS supplies,
-           SUM(b.quantity * b.purchase_price)::NUMERIC(12,2) AS purchase_sum
+           SUM(i.quantity * i.purchase_price)::NUMERIC(12,2) AS purchase_sum
     FROM supplier sp
-    JOIN supply s ON s.supplier_id = sp.supplier_id AND s.is_posted
-    JOIN batch b  ON b.supply_id = s.supply_id
+    JOIN supply s      ON s.supplier_id = sp.supplier_id AND s.is_posted
+    JOIN supply_item i ON i.supply_id = s.supply_id
     GROUP BY sp.name
 ) t
 ORDER BY place;
